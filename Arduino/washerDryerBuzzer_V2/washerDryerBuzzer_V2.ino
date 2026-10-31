@@ -100,7 +100,7 @@ void updateDryerSensor() {
   if (dryerReadingCount >= numVreadings) {
     float rmsAvg = sqrt(dryerSquareSum / numVreadings);
 
-    latestDryerState = rmsAvg > 200.0;
+    latestDryerState = rmsAvg > 600.0;
     dryerReadingReady = true;
 
     if (DEBUG) {
