@@ -85,6 +85,12 @@ void TC4_Handler() {
   }
 }
 
+constexpr unsigned long washerCooldown = 30000UL;
+
+bool washerFirstEventSeen = false;
+bool washerCooldownStarted = false;
+unsigned long lastWasherEventTime = 0;
+
 
 unsigned long lastBeepTime = 0;
 const unsigned long beepDuration = 2000;
@@ -187,15 +193,40 @@ void updateDryer() {
 }
 
 void updateWasher(){
-  bool washer1NotHome = digitalRead(washerNotHome1Pin); 
+  bool washer1NotHome = digitalRead(washerNotHome1Pin);
   bool washer2NotHome = digitalRead(washerNotHome2Pin);
-  bool newWasherOn =  washer1NotHome && washer2NotHome;
-  if (washerOn && !newWasherOn){
-    washerDone = true;
-    lastBeepTime = millis() - beepInterval;
-    Serial.println("Washer done");
-  }
+  bool newWasherOn = washer1NotHome && washer2NotHome;
+
+  bool fallingEdge = washerOn && !newWasherOn;
   washerOn = newWasherOn;
+
+  if (!fallingEdge) return;
+
+  unsigned long now = millis();
+
+  if (washerCooldownStarted &&
+      now - lastWasherEventTime < washerCooldown) {
+    if (DEBUG)
+      Serial.println("Washer event ignored (cooldown)");
+    return;
+  }
+
+  lastWasherEventTime = now;
+  washerCooldownStarted = true;
+
+  if (!washerFirstEventSeen) {
+    washerFirstEventSeen = true;
+
+    if (DEBUG)
+      Serial.println("Washer first event ignored");
+
+    return;
+  }
+
+  washerFirstEventSeen = false;
+  washerDone = true;
+  lastBeepTime = now - beepInterval;
+  Serial.println("Washer done");
 }
 
 void reset() {
