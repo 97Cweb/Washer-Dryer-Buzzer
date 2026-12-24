@@ -1,5 +1,10 @@
 //need to set serial to 1200 for upload to work
 
+const uint8_t buzz_count = 10; // 0 = infinity
+
+uint8_t dryerBeepsRemaining = 0;
+uint8_t washerBeepsRemaining = 0;
+
 const bool DEBUG=true;
 const int dryerSensorPin = A1;
 const int washerNotHome1Pin = A2;
@@ -21,7 +26,7 @@ static_assert(dftLength == 4 || dftLength == 8 || dftLength == 16,
               "Choose 4, 8 or 16 samples");
 constexpr uint8_t cyclesPerBlock = dftLength / 4;
 constexpr uint8_t blocksPerReport = 48 / dftLength; // 200 ms
-constexpr uint32_t dryerAmplitudeThreshold = 20; // ADC counts, UNCALIBRATED CHANGE ME /* TODO */
+constexpr uint32_t dryerAmplitudeThreshold = 100; // ADC counts, UNCALIBRATED CHANGE ME /* TODO */
 constexpr uint32_t dryerPowerThreshold = 4 * dryerAmplitudeThreshold * dryerAmplitudeThreshold;
 
 // Used only by the timer ISR.
@@ -129,30 +134,38 @@ void loop() {
 void updateBeeper(){
   unsigned long now = millis();
 
-  if (now - lastBeepTime < beepInterval){
-    return;
-  }
+  if (!washerDone && !dryerDone) return;
+
+  if (now - lastBeepTime < beepInterval) return;
+
+  bool playWasher = washerDone &&
+                    (!dryerDone || beepWasherNext);
 
   if (washerDone && dryerDone){
-    if(beepWasherNext){
-      tone(speakerPin,640,beepDuration);
-    }
-    else{
-      tone(speakerPin,512,beepDuration);
-    }
-    beepWasherNext = ! beepWasherNext;
-    lastBeepTime = now;
+    beepWasherNext = !beepWasherNext;
   }
-  else if (washerDone){
-    tone(speakerPin,640,beepDuration);
-    lastBeepTime = now;
-  }
-  else if (dryerDone){
-    tone (speakerPin,512, beepDuration);
-    lastBeepTime = now;
-  }
-}
 
+  if (playWasher){
+    tone(speakerPin, 640, beepDuration);
+
+    if (buzz_count != 0){
+      if (--washerBeepsRemaining == 0){
+        reset();
+      }
+    }
+  }
+  else{
+    tone(speakerPin, 512, beepDuration);
+
+    if (buzz_count != 0){
+      if (--dryerBeepsRemaining == 0){
+        reset();
+      }
+    }
+  }
+
+  lastBeepTime = now;
+}
 
 void updateDryerSensor() {
   // Copy the mailbox atomically; never print inside the ISR.
@@ -186,7 +199,7 @@ void updateDryer() {
 
   if (dryerOn && !newDryerOn) {
     dryerDone = true;
-    lastBeepTime = millis() - beepInterval;
+    dryerBeepsRemaining = buzz_count;
   }
 
   dryerOn = newDryerOn;
@@ -225,13 +238,17 @@ void updateWasher(){
 
   washerFirstEventSeen = false;
   washerDone = true;
-  lastBeepTime = now - beepInterval;
+  washerBeepsRemaining = buzz_count;
   Serial.println("Washer done");
 }
 
 void reset() {
   dryerDone = false;
   washerDone = false;
+
+  dryerBeepsRemaining = 0;
+  washerBeepsRemaining = 0;
+
 
   noTone(speakerPin);
   Serial.println("reset");
