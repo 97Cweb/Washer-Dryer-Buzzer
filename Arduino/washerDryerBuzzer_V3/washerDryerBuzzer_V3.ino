@@ -5,7 +5,8 @@ const uint8_t buzz_count = 10; // 0 = infinity
 uint8_t dryerBeepsRemaining = 0;
 uint8_t washerBeepsRemaining = 0;
 
-const bool DEBUG=true;
+const bool DEBUG=false; // Dryer debug output
+const bool DEBUG_WASHER=true; // Washer input edges and decisions
 const int dryerSensorPin = A1;
 const int washerNotHome1Pin = A2;
 const int washerNotHome2Pin = A3;
@@ -90,12 +91,66 @@ void TC4_Handler() {
   }
 }
 
-constexpr unsigned long washerCooldown = 30000UL;
+// Genuine LOW pulses measured 640-646 ms; interference measured 0-2 ms.
+constexpr unsigned long washerMinTripDuration = 300UL;
 
-bool washerFirstEventSeen = false;
-bool washerCooldownStarted = false;
-unsigned long lastWasherEventTime = 0;
+bool washerTripPending = false;
+unsigned long washerTripStart = 0;
+uint8_t washerTripSensor = 0; // 1 = A2 LOW, 2 = A3 LOW
 
+// Log raw A2, raw A3 and the combined A2 && A3 signal.
+const char* const washerSignalNames[] = {"A2", "A3", "BOTH"};
+bool washerLogInitialized[3] = {};
+bool washerLoggedState[3] = {};
+bool washerFirstInterval[3] = {true, true, true};
+unsigned long washerStateSince[3] = {};
+
+void logWasherSignal(uint8_t index, bool state, unsigned long now) {
+  if (!DEBUG_WASHER) return;
+
+  const bool first = !washerLogInitialized[index];
+  if (!first && state == washerLoggedState[index]) return;
+
+  // CSV: WASHER,time_ms,signal,new_state,previous_state_ms,event
+  // On a rising edge, previous_state_ms is the LOW (trip) duration.
+  Serial.print("WASHER,");
+  Serial.print(now);
+  Serial.print(",");
+  Serial.print(washerSignalNames[index]);
+  Serial.print(",");
+  Serial.print(state ? "HIGH" : "LOW");
+  Serial.print(",");
+  if (!first) Serial.print(now - washerStateSince[index]);
+  Serial.print(",");
+  if (first) {
+    Serial.println("INIT");
+  } else if (washerFirstInterval[index]) {
+    Serial.println("FIRST_EDGE");
+    washerFirstInterval[index] = false;
+  } else {
+    Serial.println(state ? "RISE" : "FALL");
+  }
+
+  washerLogInitialized[index] = true;
+  washerLoggedState[index] = state;
+  washerStateSince[index] = now;
+}
+
+void logWasherDecision(unsigned long now, const char* decision) {
+  if (!DEBUG_WASHER) return;
+  Serial.print("WASHER_DECISION,");
+  Serial.print(now);
+  Serial.print(",");
+  Serial.println(decision);
+}
+
+void triggerWasher(unsigned long now) {
+  washerTripPending = false; // Do not trigger again until both inputs return HIGH.
+  washerDone = true;
+  washerBeepsRemaining = buzz_count;
+  logWasherDecision(now, "BUZZER_TRIGGERED");
+  Serial.println("Washer done");
+}
 
 unsigned long lastBeepTime = 0;
 const unsigned long beepDuration = 2000;
@@ -116,17 +171,33 @@ void setup(){
   startDryerTimer();
 
   Serial.println("Start");
+  if (DEBUG_WASHER) {
+    Serial.println("WASHER,time_ms,signal,new_state,previous_state_ms,event");
+    Serial.println("WASHER_DECISION,time_ms,decision");
+  }
 
 }
 void loop() {
+  const bool washer1NotHome = digitalRead(washerNotHome1Pin);
+  const bool washer2NotHome = digitalRead(washerNotHome2Pin);
+  const bool newWasherOn = washer1NotHome && washer2NotHome;
+  const unsigned long washerNow = millis();
+
+  logWasherSignal(0, washer1NotHome, washerNow);
+  logWasherSignal(1, washer2NotHome, washerNow);
+  logWasherSignal(2, newWasherOn, washerNow);
+
   if (!digitalRead(resetPin)) {
+    // Acknowledge/cancel a pending trip without re-triggering on a held LOW.
+    washerTripPending = false;
+    washerOn = newWasherOn;
     reset();
     return;
   }
 
   updateDryerSensor();
   updateDryer();
-  updateWasher();
+  updateWasher(washer1NotHome, washer2NotHome, washerNow);
   updateBeeper();
 }
 
@@ -205,41 +276,54 @@ void updateDryer() {
   dryerOn = newDryerOn;
 }
 
-void updateWasher(){
-  bool washer1NotHome = digitalRead(washerNotHome1Pin);
-  bool washer2NotHome = digitalRead(washerNotHome2Pin);
-  bool newWasherOn = washer1NotHome && washer2NotHome;
-
-  bool fallingEdge = washerOn && !newWasherOn;
+void updateWasher(bool washer1NotHome, bool washer2NotHome, unsigned long now) {
+  const bool newWasherOn = washer1NotHome && washer2NotHome;
+  const bool fallingEdge = washerOn && !newWasherOn;
   washerOn = newWasherOn;
 
-  if (!fallingEdge) return;
-
-  unsigned long now = millis();
-
-  if (washerCooldownStarted &&
-      now - lastWasherEventTime < washerCooldown) {
-    if (DEBUG)
-      Serial.println("Washer event ignored (cooldown)");
+  if (newWasherOn) {
+    // Rearm when both sensors are HIGH. If a pending pulse ended between
+    // loop calls, classify it using the observed LOW duration.
+    if (washerTripPending) {
+      if (now - washerTripStart >= washerMinTripDuration) {
+        triggerWasher(now);
+      } else {
+        washerTripPending = false;
+        logWasherDecision(now, "IGNORED_SHORT_PULSE");
+      }
+    }
     return;
   }
 
-  lastWasherEventTime = now;
-  washerCooldownStarted = true;
-
-  if (!washerFirstEventSeen) {
-    washerFirstEventSeen = true;
-
-    if (DEBUG)
-      Serial.println("Washer first event ignored");
-
+  // Only one sensor should be LOW at a time.
+  if (!washer1NotHome && !washer2NotHome) {
+    if (fallingEdge || washerTripPending) {
+      logWasherDecision(now, "IGNORED_BOTH_LOW");
+    }
+    washerTripPending = false;
     return;
   }
 
-  washerFirstEventSeen = false;
-  washerDone = true;
-  washerBeepsRemaining = buzz_count;
-  Serial.println("Washer done");
+  const uint8_t lowSensor = washer1NotHome ? 2 : 1;
+
+  if (fallingEdge) {
+    washerTripStart = now;
+    washerTripSensor = lowSensor;
+    washerTripPending = true;
+  }
+
+  if (!washerTripPending) return;
+
+  // Reject a change of active sensor without a return to both HIGH.
+  if (lowSensor != washerTripSensor) {
+    washerTripPending = false;
+    logWasherDecision(now, "IGNORED_SENSOR_CHANGE");
+    return;
+  }
+
+  if (now - washerTripStart >= washerMinTripDuration) {
+    triggerWasher(now);
+  }
 }
 
 void reset() {
